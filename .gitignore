@@ -15,6 +15,15 @@ env/
 *.key
 *.p12
 
+# 扫码登录用的二维码图片：图里就是带 qrcode_key 的登录 URL，
+# 在有效期内扫一下就能登进账号 —— 等同临时凭证，绝不能提交。
+qr_*.png
+q_*.png
+# 本地 token / 会话（正常情况下都在系统临时目录，这里只是兜底）
+token.json
+session.json
+pending_revoke.json
+
 # —— 本项目的产物与缓存（体积巨大 / 含第三方内容，不要上传）——
 # 视频与音频缓存
 assets/
@@ -45,6 +54,15 @@ build/
 test_results*.txt
 *.tmp
 *.bak
+
+# —— 本机排障/一次性脚本留下的东西 ——
+%TEMP%/
+_dnsfix/
+_dnsfix.sh
+_qr_loop.sh
+probe_*.txt
+audit_result.json
+cid_page_map_*.json
 
 # —— 编辑器 / 系统 ——
 .vscode/

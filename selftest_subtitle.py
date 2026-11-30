@@ -469,6 +469,7 @@ def t_auth(tmp: str) -> None:
     A.SESSION_FILE = os.path.join(tmp, "session.json")
     A.PENDING_FILE = os.path.join(tmp, "pending.json")
     A.PENDING_REVOKE_FILE = os.path.join(tmp, "pending_revoke.json")
+    A.TOKEN_FILE = os.path.join(tmp, "token.json")  # 绝不碰真实 token
 
     A.wipe_session()
     check("初始无会话", A.load_session() is None)
@@ -540,6 +541,387 @@ def t_auth(tmp: str) -> None:
         check("二维码库缺失（跳过）", True)
 
 
+def t_browser_cookie(tmp: str) -> None:
+    """借 Chrome 登录态：解析/去重/TTL/失败分支，以及「绝不注销」的两道闸门。
+
+    全部离线：网络函数一律打桩，不碰真实 Cookie，也不碰真实会话文件。
+    """
+    print("\n[8] 借 Chrome 登录态（免扫码）")
+    import bili_auth as A
+    import bili_browser_cookie as BC
+
+    A.SESSION_DIR = tmp
+    A.SESSION_FILE = os.path.join(tmp, "session.json")
+    A.PENDING_FILE = os.path.join(tmp, "pending.json")
+    A.PENDING_REVOKE_FILE = os.path.join(tmp, "pending_revoke.json")
+    A.TOKEN_FILE = os.path.join(tmp, "token.json")  # 绝不碰真实 token
+    A.wipe_session()
+
+    def ck(name, value, domain=".bilibili.com", exp=None):
+        return {"name": name, "value": value, "domain": domain, "path": "/",
+                "secure": True, "httpOnly": True, "expirationDate": exp}
+
+    now = time.time()
+    # —— 解析：只认 5 个键，其余忽略
+    creds = BC.to_creds([
+        ck("SESSDATA", "sd"), ck("bili_jct", "jct"), ck("DedeUserID", "42"),
+        ck("buvid3", "b3"), ck("buvid4", "b4"),
+        ck("bili_ticket", "ticket"), ck("_uuid", "uuid"),
+    ])
+    check("只取 5 个凭证键", set(creds) == {"sessdata", "bili_jct", "dedeuserid", "buvid3", "buvid4"},
+          str(sorted(creds)))
+    check("DedeUserID → dedeuserid", creds.get("dedeuserid") == "42")
+
+    # —— 去重：根域优先，其次过期更晚
+    picked = BC.to_creds([
+        ck("SESSDATA", "www-version", "www.bilibili.com", now + 9999),
+        ck("SESSDATA", "root-version", ".bilibili.com", now + 10),
+    ])
+    check("同名 Cookie 优先 .bilibili.com 根域", picked.get("sessdata") == "root-version",
+          str(picked.get("sessdata")))
+    picked2 = BC.to_creds([
+        ck("bili_jct", "older", ".bilibili.com", now + 10),
+        ck("bili_jct", "newer", ".bilibili.com", now + 9999),
+    ])
+    check("同域同名取过期更晚的", picked2.get("bili_jct") == "newer", str(picked2.get("bili_jct")))
+
+    # —— 本地缓存时长：夹在 30 分钟 ~ 30 天
+    ttl_30d = BC.sessdata_ttl([ck("SESSDATA", "sd", exp=now + 90 * 86400)])
+    check("超长有效期压到 30 天", ttl_30d == 30 * 86400, str(ttl_30d))
+    ttl_min = BC.sessdata_ttl([ck("SESSDATA", "sd", exp=now + 60)])
+    check("将过期时至少留 30 分钟", ttl_min == 1800, str(ttl_min))
+    ttl_none = BC.sessdata_ttl([ck("SESSDATA", "sd")])
+    check("无过期时间用兜底值", ttl_none == BC.FALLBACK_TTL, str(ttl_none))
+
+    # —— fetch_creds 的三条失败分支（打桩 read_cookies，不联网）
+    real_read = BC.read_cookies
+    try:
+        BC.read_cookies = lambda **kw: [ck("buvid3", "b3")]  # 只有匿名 cookie
+        r = BC.fetch_creds()
+        check("未登录 → 明确报「未登录」", r.get("ok") is False and "未登录" in r.get("error", ""),
+              str(r.get("error"))[:60])
+
+        BC.read_cookies = lambda **kw: [ck("SESSDATA", "abc")]
+        r = BC.fetch_creds()
+        check("SESSDATA 格式异常被拦", r.get("ok") is False and "格式异常" in r.get("error", ""),
+              str(r.get("error"))[:60])
+
+        BC.read_cookies = lambda **kw: [ck("SESSDATA", "abc%2C1790000000%2Cxyz*21"),
+                                       ck("bili_jct", "jct")]
+        r = BC.fetch_creds()
+        check("正常 cookie → ok", r.get("ok") is True and r["creds"]["sessdata"].endswith("*21"),
+              str(r)[:80])
+
+        def boom(**kw):
+            raise BC.BridgeError("扩展没连上")
+        BC.read_cookies = boom
+        r = BC.fetch_creds()
+        check("桥接失败给出扫码兜底提示", r.get("ok") is False and "--login qr" in r.get("hint", ""),
+              str(r.get("hint")))
+    finally:
+        BC.read_cookies = real_read
+
+    # —— 闸门一：revoke() 拒绝浏览器凭证（否则会把人从 Chrome 踢下线）
+    ok, msg = A.revoke({"sessdata": "s", "bili_jct": "j", "source": "browser"})
+    check("revoke 拒绝注销浏览器凭证", ok is False and "不注销" in msg, msg[:40])
+
+    # —— 闸门二：destroy() 只清本地、不写待注销todo
+    A.save_session({"sessdata": "s", "bili_jct": "j", "source": "browser"},
+                   ttl=60, source="browser")
+    A.destroy()
+    check("destroy 后本地会话已清", not os.path.exists(A.SESSION_FILE))
+    check("destroy 不留待注销todo", not os.path.exists(A.PENDING_REVOKE_FILE))
+
+    # —— 策略顺序：本地有效会话优先，绝不重复读浏览器
+    A.save_session({"sessdata": "s", "source": "browser"}, ttl=60, source="browser")
+    real_who, real_browser = A.whoami_state, A.browser_login
+    try:
+        A.whoami_state = lambda creds, timeout=10: ("ok", "tester")
+
+        def must_not_call(**kw):
+            raise AssertionError("本地会话有效时不该去读浏览器")
+        A.browser_login = must_not_call
+        r = A.resolve_credentials(login="auto", verbose=False)
+        check("复用本地会话，不重复读浏览器",
+              r.get("source") == "browser" and r.get("ephemeral") is False, str(r.get("source")))
+        check("浏览器来源不算一次性", r.get("ephemeral") is False)
+
+        # browser=False：跳过浏览器，直接走扫码（qr_login 打桩）
+        A.wipe_session()
+        real_qr = A.qr_login
+        A.qr_login = lambda **kw: {"ok": False, "error": "qr-stub"}
+        try:
+            r = A.resolve_credentials(login="auto", browser=False, verbose=False)
+            check("--no-browser 时直接走扫码", r.get("error") == "qr-stub", str(r.get("error")))
+        finally:
+            A.qr_login = real_qr
+
+        # browser 失败 → 报错而不是崩溃
+        A.browser_login = lambda **kw: {"ok": False, "error": "Chrome 未登录", "hint": "登录后再试"}
+        r = A.resolve_credentials(login="browser", verbose=False)
+        check("强制 browser 失败时返回错误", r.get("creds") == {} and "Chrome" in r.get("error", ""),
+              str(r.get("error")))
+    finally:
+        A.whoami_state, A.browser_login = real_who, real_browser
+
+    A.wipe_session()
+
+
+def t_http(tmp: str) -> None:
+    """零依赖 HTTP 层：状态码语义 / cookie 域匹配 / 流式 / 表单 POST。"""
+    print("\n[9] 零依赖 HTTP 层（urllib 版 Session）")
+    import http.server
+    import socketserver
+    import threading
+
+    import bili_http as H
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *a):  # 静音
+            pass
+
+        def do_GET(self):
+            if self.path.startswith("/json"):
+                body = b'{"code":0,"ok":true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path.startswith("/412"):
+                body = b'{"code":-412}'
+                self.send_response(412)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path.startswith("/setck"):
+                self.send_response(200)
+                self.send_header("Set-Cookie",
+                                 "SESSDATA=abc%2C123%2Cxyz*21; Domain=.bilibili.com; Path=/; HttpOnly")
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"ok")
+            elif self.path.startswith("/big"):
+                body = b"x" * 65536
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(n).decode()
+            body = json.dumps({"got": raw}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler)
+    base = "http://127.0.0.1:%d" % srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        s = H.Session(trust_env=False)
+        r = s.get(base + "/json", params={"a": 1})
+        check("GET + 参数 + json()", r.status_code == 200 and r.json()["code"] == 0)
+        check("content-type 小写访问", "json" in (r.headers.get("content-type") or ""))
+
+        r = s.get(base + "/412")
+        check("412 不抛异常（业务信号）", r.status_code == 412 and r.json()["code"] == -412)
+        check("raise_for_status 才抛", _raises(r.raise_for_status))
+
+        r = s.get(base + "/nope")
+        check("404 也是普通响应", r.status_code == 404)
+
+        s.get(base + "/setck")
+        check("Set-Cookie 进罐", s.cookies.get("SESSDATA", "").startswith("abc%2C"))
+        check("跨子域会带上 cookie",
+              "SESSDATA=" in s.cookies.header_for("https://api.bilibili.com/x/web-interface/nav"))
+        check("别的域不带上", s.cookies.header_for("https://example.com/") == "")
+
+        r = s.post(base + "/post", data={"biliCSRF": "tok"})
+        check("表单 POST 编码", r.json()["got"] == "biliCSRF=tok")
+
+        r = s.get(base + "/big", stream=True)
+        n = sum(len(c) for c in r.iter_content(4096))
+        check("流式下载完整", n == 65536, str(n))
+
+        check("连不上抛 ConnectionError",
+              _raises(lambda: H.Session(trust_env=False).get("http://127.0.0.1:1/x", timeout=2),
+                      ConnectionError))
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def _raises(fn, exc=Exception) -> bool:
+    try:
+        fn()
+    except exc:
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+    return False
+
+
+def t_qr(tmp: str) -> None:
+    """零依赖二维码：矩阵与参考实现逐格比对 + PNG 结构 + 超长报错。"""
+    print("\n[10] 零依赖二维码（qr_min）")
+    import qr_min as Q
+
+    text = "https://passport.bilibili.com/h5-app/passport/login/scan?qrcode_key=abc123&from=main"
+    m = Q.encode(text)
+    ver = (len(m) - 17) // 4
+    check("矩阵尺寸符合 17+4v", len(m) == 17 + 4 * ver, f"size={len(m)} v={ver}")
+    check("三个定位图案是黑的",
+          m[0][0] and m[0][-1] and m[-1][0])
+    check("定位图案中心是黑的", m[3][3] and m[3][-4] and m[-4][3])
+    check("静区外无越界", all(len(row) == len(m) for row in m))
+
+    png = os.path.join(tmp, "qr_selftest.png")
+    Q.render(text, png, box=4, border=2)
+    head = open(png, "rb").read(8)
+    check("PNG 魔术字节", head == b"\x89PNG\r\n\x1a\n", head.hex())
+    check("PNG 非空", os.path.getsize(png) > 300)
+
+    ok_long = _raises(lambda: Q.encode("x" * 400), ValueError)
+    check("超长内容明确报错（不画错图）", ok_long)
+    check("纠错等级非法时报错", _raises(lambda: Q.encode("a", ecl="Z"), ValueError))
+
+    # 交叉验证：装了 qrcode 库就逐格比对（离线，不需要网络）
+    try:
+        import qrcode
+    except ImportError:
+        print("  · 没装 qrcode 库，跳过逐格比对（本机核心路径不需要它）")
+        return
+
+    ecls = {"L": qrcode.constants.ERROR_CORRECT_L, "M": qrcode.constants.ERROR_CORRECT_M,
+            "Q": qrcode.constants.ERROR_CORRECT_Q}
+    bad = 0
+    for t in (text, "https://www.bilibili.com/", "短", "A" * 40):
+        for ecl in ecls:
+            v = Q._pick_version(len(t.encode()), ecl)
+            for mask in range(8):
+                mine = [list(r) for r in Q.encode(t, ecl=ecl, version=v, mask=mask)]
+                q = qrcode.QRCode(version=v, error_correction=ecls[ecl],
+                                  box_size=1, border=0, mask_pattern=mask)
+                q.add_data(qrcode.util.QRData(t.encode("utf-8"),
+                                              mode=qrcode.util.MODE_8BIT_BYTE))
+                q.make(fit=False)
+                if mine != [list(r) for r in q.get_matrix()]:
+                    bad += 1
+                    break
+    check("与 qrcode 库逐格一致（4 内容 × 3 等级 × 8 掩码）", bad == 0, f"{bad} 组不一致")
+
+
+def t_token(tmp: str) -> None:
+    """长期 token：粘贴解析 / 存读过期 / 不受 wipe 影响 / 绝不注销。"""
+    print("\n[11] 长期 token（零外部依赖的登录方式）")
+    import bili_auth as A
+
+    A.SESSION_DIR = tmp
+    A.SESSION_FILE = os.path.join(tmp, "session.json")
+    A.PENDING_FILE = os.path.join(tmp, "pending.json")
+    A.PENDING_REVOKE_FILE = os.path.join(tmp, "pending_revoke.json")
+    A.TOKEN_FILE = os.path.join(tmp, "token.json")  # 绝不碰真实 token
+    A.TOKEN_FILE = os.path.join(tmp, "token.json")
+    A.wipe_session()
+    A.forget_token()
+
+    full = "SESSDATA=abc%2C1790000000%2Cxyz*21; bili_jct=jct123; DedeUserID=42"
+    parsed = A.parse_cookie_text(full)
+    check("解析整条 Cookie 头", parsed["sessdata"].startswith("abc%2C") and parsed["bili_jct"] == "jct123")
+    check("解析 DedeUserID", parsed["dedeuserid"] == "42")
+    check("裸值当 SESSDATA", A.parse_cookie_text("abc%2C1%2Cx*21")["sessdata"] == "abc%2C1%2Cx*21")
+    check("空串不炸", A.parse_cookie_text("")["sessdata"] == "")
+
+    check("初始没有 token", A.load_token() is None)
+    A.save_token(parsed, ttl=60)
+    tok = A.load_token()
+    check("保存后可读回", tok and tok["sessdata"].startswith("abc%2C"))
+    check("token 只留 5 个凭证键",
+          set(tok) == {"sessdata", "bili_jct", "dedeuserid", "buvid3", "buvid4",
+                       "saved_at", "expires", "note"}, str(sorted(tok)))
+    st = A.token_status()
+    check("token_status 不含凭证值", st.get("has_token") and "abc%2C" not in json.dumps(st, ensure_ascii=False))
+
+    # 会话清空不能顺手把 token 删了（用户是特意存的）
+    A.save_session({"sessdata": "s", "bili_jct": "j"}, ttl=60, source="qr")
+    A.wipe_session()
+    check("wipe_session 不动 token", A.load_token() is not None)
+
+    A.save_token(parsed, ttl=-1)  # 已过期
+    check("过期 token 读不到", A.load_token() is None)
+    check("过期 token 文件被焚毁", not os.path.exists(A.TOKEN_FILE))
+
+    A.save_token(parsed, ttl=60)
+    check("forget 返回是否删过", A.forget_token() is True)
+    check("forget 后文件消失", not os.path.exists(A.TOKEN_FILE))
+    check("再 forget 返回 False", A.forget_token() is False)
+
+    # 借用型凭证（含 token）一律拒绝注销
+    ok, msg = A.revoke({"sessdata": "s", "bili_jct": "j", "source": "token"})
+    check("revoke 拒绝注销 token", ok is False and "不注销" in msg, msg[:40])
+    A.save_session({"sessdata": "s", "bili_jct": "j", "source": "token"}, ttl=60, source="token")
+    A.destroy()
+    check("destroy 只清会话不写待注销todo", not os.path.exists(A.PENDING_REVOKE_FILE))
+
+    # 解析顺序：token 有效时必须优先于「借浏览器」
+    A.save_session({"sessdata": "s"}, ttl=-1, source="qr")
+    A.wipe_session()
+    A.save_token(parsed, ttl=60)
+    real_who, real_browser = A.whoami_state, A.browser_login
+    try:
+        A.whoami_state = lambda creds, timeout=10: ("ok", "tester")
+
+        def must_not_call(**kw):
+            raise AssertionError("token 有效时不该去读浏览器")
+        A.browser_login = must_not_call
+        r = A.resolve_credentials(login="auto", verbose=False)
+        check("token 优先于借浏览器", r.get("source") == "token", str(r.get("source")))
+        check("token 不算一次性（不注销）", r.get("ephemeral") is False)
+    finally:
+        A.whoami_state, A.browser_login = real_who, real_browser
+    A.wipe_session()
+    A.forget_token()
+
+
+def t_no_deps() -> None:
+    """核心链路必须零第三方依赖：在禁用第三方库的子进程里导入一遍。"""
+    print("\n[12] 核心链路零第三方依赖")
+    import subprocess
+
+    code = (
+        "import builtins,sys\n"
+        "BAN={'requests','urllib3','certifi','charset_normalizer','idna','qrcode','PIL',"
+        "'cv2','numpy','av','faster_whisper','opencc','send2trash','curl_cffi','websockets'}\n"
+        "_real=builtins.__import__\n"
+        "def guard(n,*a,**k):\n"
+        "    if n.split('.')[0] in BAN: raise ImportError('banned: '+n)\n"
+        "    return _real(n,*a,**k)\n"
+        "builtins.__import__=guard\n"
+        "sys.path.insert(0, %r)\n"
+        "import bili_http, bili_auth, bili_subtitle, bilibili_client, qr_min\n"
+        "import bili_notes, bili_frames, md_to_html, zh_convert, youtube_client\n"
+        "qr_min.encode('https://www.bilibili.com/')\n"
+        "print('ZERO-DEP-OK')\n"
+    ) % os.path.join(BASE, "src")
+    try:
+        out = subprocess.run([sys.executable, "-c", code], capture_output=True,
+                             text=True, timeout=90)
+        ok = "ZERO-DEP-OK" in (out.stdout or "")
+        check("禁用第三方库后核心模块仍可导入运行", ok,
+              (out.stderr or "")[-160:].replace("\n", " "))
+    except Exception as e:  # noqa: BLE001
+        check("禁用第三方库后核心模块仍可导入运行", False, str(e)[:120])
+
+
 def t_zh() -> None:
     """繁简转换：whisper 默认吐繁体，必须压成简体。"""
     print("\n[6] 繁简转换")
@@ -588,6 +970,15 @@ def main() -> int:
         t_fetch(tmp)
     with tempfile.TemporaryDirectory() as tmp:
         t_auth(tmp)
+    with tempfile.TemporaryDirectory() as tmp:
+        t_browser_cookie(tmp)
+    with tempfile.TemporaryDirectory() as tmp:
+        t_http(tmp)
+    with tempfile.TemporaryDirectory() as tmp:
+        t_qr(tmp)
+    with tempfile.TemporaryDirectory() as tmp:
+        t_token(tmp)
+    t_no_deps()
     t_whisper_consent()
     t_background_consent()
     t_parse_pages()

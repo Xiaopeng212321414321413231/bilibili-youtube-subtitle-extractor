@@ -8,7 +8,10 @@ import os
 import sys
 import shutil
 
-import requests
+try:
+    from .bili_http import Session
+except ImportError:
+    from bili_http import Session
 
 MODEL_ID = "Systran/faster-whisper-small"
 SAVE_DIR = os.path.expanduser("~/.cache/whisper_direct/small")
@@ -29,10 +32,11 @@ def download_file(filename: str) -> bool:
 
     print(f"  {filename} ...", end=" ", flush=True)
     try:
-        r = requests.get(url, stream=True, timeout=120)
+        r = Session().get(url, stream=True, timeout=120)
         r.raise_for_status()
         with open(path, "wb") as f:
-            shutil.copyfileobj(r.raw, f)
+            for chunk in r.iter_content(1 << 18):
+                f.write(chunk)
         size = os.path.getsize(path)
         print(f"OK ({size / 1024 / 1024:.1f} MB)")
         return True

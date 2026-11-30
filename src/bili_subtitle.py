@@ -33,7 +33,10 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Iterable, Optional
 from urllib.parse import urlencode
 
-import requests
+try:  # 包内导入（python -m src.xxx）
+    from .bili_http import Session
+except ImportError:  # 脚本直跑
+    from bili_http import Session
 
 log = logging.getLogger("bili_sub")
 
@@ -194,7 +197,7 @@ class BiliSubtitleClient:
         if cache_dir:
             os.makedirs(cache_dir, exist_ok=True)
 
-        self.s = requests.Session()
+        self.s = Session()
         self.s.headers.update(
             {
                 "User-Agent": UA,
@@ -220,7 +223,7 @@ class BiliSubtitleClient:
         # 直连专用 session（trust_env=False），与主 session 彻底隔离。
         # 早期版本靠临时改 self.s.trust_env 切链路，但多个线程共用一个
         # session 时会互相踩：A 线程刚改成直连，B 线程的请求就跟着变了。
-        self._direct: Optional[requests.Session] = None
+        self._direct: Optional[Session] = None
         self._use_direct = not _proxy_ok
         if sessdata:
             self.s.cookies.set("SESSDATA", sessdata, domain=".bilibili.com")
@@ -236,14 +239,14 @@ class BiliSubtitleClient:
         self._view_cache: dict[str, dict] = {}
         self._summary_cache: dict[str, str] = {}
 
-    def _session(self, direct: Optional[bool] = None) -> requests.Session:
+    def _session(self, direct: Optional[bool] = None) -> Session:
         """取用于发请求的 session。direct=True 时走直连（忽略环境代理）。"""
         if direct is None:
             direct = self._use_direct
         if not direct:
             return self.s
         if self._direct is None:
-            sd = requests.Session()
+            sd = Session()
             sd.trust_env = False  # 只此一处，之后永不改动
             sd.headers.update(self.s.headers)
             self._direct = sd

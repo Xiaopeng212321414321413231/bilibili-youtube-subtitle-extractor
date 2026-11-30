@@ -120,7 +120,10 @@ def _sub_client():
         sess = load_session()
         if sess:
             _SUB_CLIENT.apply_credentials(sess)
-            logger.info("使用一次性扫码会话（剩余 %d 分钟）", max(0, int(sess["expires"] - time.time()) // 60))
+            label = {"browser": "浏览器登录态", "token": "本地 token"}.get(
+                sess.get("source"), "一次性扫码会话")
+            logger.info("使用%s（剩 %d 分钟）", label,
+                        max(0, int(sess["expires"] - time.time()) // 60))
     return _SUB_CLIENT
 
 

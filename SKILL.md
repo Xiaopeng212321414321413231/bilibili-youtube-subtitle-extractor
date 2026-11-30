@@ -1,6 +1,6 @@
 ---
 name: bilibili-extract
-description: 提取 B站视频并做成图文笔记。当用户提供 B站链接、BV号、合集或搜索关键词，要求提取/转写/总结视频内容、生成图文笔记、导入知识库（IMA 等）时使用。手机扫码登录拿一次性会话（用完自动注销焚毁）。产物固定为「画面 + 文字」：下载原视频按章节抽帧 + 字幕（官方CC/B站AI字幕均可自动提取，连续三次失败后必须询问用户是否使用 faster-whisper），抽帧不可跳过、没有只出文本的模式；支持多P批量、字幕预探测与三层防串台校验、点赞 <5 自动跳过。**一期一个 HTML、逐篇投递知识库**（图 base64 内嵌不断链），**不做合并**；含 28 讲合集拆成单篇的完整实战范例。
+description: 提取 B站视频并做成图文笔记。当用户提供 B站链接、BV号、合集或搜索关键词，要求提取/转写/总结视频内容、生成图文笔记、导入知识库（IMA 等）时使用。**核心链路零第三方依赖**（标准库实现 HTTP 层与二维码）。登录态优先用本地长期 token，其次借 Chrome 已登录的会话（读浏览器 Cookie，免扫码、不注销），兜底手机扫码一次性会话（用完自动注销焚毁）。产物固定为「画面 + 文字」：下载原视频按章节抽帧 + 字幕（官方CC/B站AI字幕均可自动提取，连续三次失败后必须询问用户是否使用 faster-whisper），抽帧不可跳过、没有只出文本的模式；支持多P批量、字幕预探测与三层防串台校验、点赞 <5 自动跳过。**一期一个 HTML、逐篇投递知识库**（图 base64 内嵌不断链），**不做合并**；含 28 讲合集拆成单篇的完整实战范例。
 ---
 
 # bilibili-extract · 视频 → 图文笔记
@@ -24,7 +24,14 @@ description: 提取 B站视频并做成图文笔记。当用户提供 B站链接
 三条铁律：
 1. **能手拿字幕就不下载音频。**
 2. **Whisper 必须先问用户** —— 官方 CC / B站 AI 字幕完整尝试三次；仍失败就停下来征求授权，不能自行转写。
-3. **不长期保存 Cookie** —— 只走手机扫码的一次性会话，任务结束就注销焚毁；不读取 `.env` 长期 Cookie。
+3. **凭证只借不注销** —— 优先本地 token，其次借 Chrome 已登录的会话，兜底手机扫码；借用型（`token`/`browser`）**绝不注销**，扫码会话用完注销焚毁；一律不读 `.env`。
+
+> 两种凭证性质完全不同：`token`/`browser` 是**借**用户自己的登录态，`qr` 是**独立一次性会话**。
+> 借来的调注销接口 = 把用户从自己的浏览器踢下线，这条不能通融 —— 代码里两道闸门
+> （`revoke()` 直接拒收 `BORROWED_SOURCES` + `destroy()` 只清本地），改动时别拆。
+>
+> 另外：**核心链路零第三方依赖**（HTTP / 二维码 / 字幕 / 音频下载全是标准库）。
+> 想加功能时先问一句「标准库能不能做」，别顺手引 requests / qrcode 回去。
 
 ## 工具位置
 
@@ -34,7 +41,10 @@ description: 提取 B站视频并做成图文笔记。当用户提供 B站链接
 | 文件 | 作用 |
 |---|---|
 | `extract_bilibili.py` | **主执行脚本**：认证→探测→抓字幕→缺口转写→落盘 |
-| `src/bili_auth.py` | **扫码登录**：二维码、一次性会话、注销、焚毁 |
+| `src/bili_http.py` | **零依赖 HTTP**：urllib 版 Session，替代 requests（4xx 不抛、按域匹配 cookie） |
+| `src/bili_auth.py` | **认证**：长期 token（`source=token`）、借 Chrome、扫码；注销闸门 |
+| `src/qr_min.py` | **零依赖二维码**：纯 zlib 生成 PNG，替掉 qrcode + Pillow |
+| `src/bili_browser_cookie.py` | **免扫码取 Cookie**：借 opencli 扩展读 Chrome 里 HttpOnly 的 SESSDATA |
 | `src/bili_subtitle.py` | 字幕直取：按 cid 查轨道、AI 字幕二次取址、缓存 |
 | `src/bili_notes.py` | **图文笔记管线**：字幕取文 → 自动分章 → 按章抽帧（必经）→ 底稿+联系表 |
 | `src/bili_frames.py` | **取画面**：DASH 视频轨下载、PyAV 定点抽帧、dHash 去重、联系表 |
@@ -50,7 +60,7 @@ description: 提取 B站视频并做成图文笔记。当用户提供 B站链接
 | `tools/verify_merge.py` | ⚠️ 同上，合并后做四维校验用 |
 | `src/bilibili_client.py` | 元信息 / 音频下载；`get_subtitles()` 委托 `bili_subtitle` |
 | `src/zh_convert.py` | 繁→简转换（opencc 优先，内置 392 字兜底；不用 zhconv，它是 GPL） |
-| `selftest_subtitle.py` | 自检（92 项，离线可跑） |
+| `selftest_subtitle.py` | 自检（149 项，离线可跑；含零依赖验证） |
 | `notes/<BV>_P<nn>/` | **主产物**：`transcript.md` / `frames.json` / `frames/` / `contacts/` / `meta.json` |
 | `extracted/` | 运行记录：`<BV>.json`（每P状态/来源/字数/帧数）|
 | `assets/video/` `assets/frames/` | 视频流与帧缓存（按 `<BV>_<cid>` 命名，重跑不重复下载） |
@@ -58,44 +68,95 @@ description: 提取 B站视频并做成图文笔记。当用户提供 B站链接
 
 Python：优先使用仓库自己的 `.venv`；`-m src.bili_notes` 需在仓库根目录下执行。
 
-## 认证：扫码登录，用完即焚
+## 认证：三档，按「干预最少」排序
 
-B站 AI 字幕**必须登录**才下发。不要手抄 SESSDATA（长期凭证、明文落盘、容易忘记删），走扫码：
+B站 AI 字幕**必须登录**才下发。`--login auto` 依次尝试三档，正常情况走第一档就结束：
+
+```
+本地缓存会话 → 长期 token → 借 Chrome 登录态 → 手机扫码
+```
+
+**先问一句：这台机器存过 token 吗？** 存过就什么都不用管，直接跑。
+
+### 路线 A（推荐）：长期 token
+
+用户一次性粘一份 Cookie 进来，之后**再也不用登录**，也不依赖任何外部工具。
 
 ```bash
 cd "<repo-root>"
 
+python src/bili_auth.py token --set        # 交互粘贴（不回显），校验通过才存
+python src/bili_auth.py token --show       # 看状态：剩余天数 / 有哪些键（不打印值）
+python src/bili_auth.py token --forget     # 撤销：立刻删除
+python src/bili_auth.py login --token      # 只把 token 灌进本地缓存，不跑任务
+```
+
+粘贴内容容错三种形态，从浏览器 DevTools 的 `Application → Cookies` 或
+「Copy as cURL」里捞都行：
+
+```
+SESSDATA=abc%2C1790000000%2Cxyz*21; bili_jct=...; DedeUserID=...
+SESSDATA=abc%2C1790000000%2Cxyz*21        # 只有一项也行，够读字幕
+abc%2C1790000000%2Cxyz*21                  # 裸值也认，按住当 SESSDATA
+```
+
+存在 `%TEMP%\bili_ephemeral\token.json`（0600），**默认 30 天**（`--ttl` 可调）。
+
+> ⚠️ 这是**长期凭证**，与扫码会话（30 分钟即焚）性质不同。`token --set` 会先让用户确认；
+> 只有用户明确要「以后都别再问我」时才存。撤销方式：`token --forget`，
+> 或手机 B站 App「设置 → 退出登录」全局作废。
+
+### 路线 B：借 Chrome 登录态（免粘贴，需扩展）
+
+Chrome 里已登录 B站 时，借它的会话用。原理见 `src/bili_browser_cookie.py`：
+opencli 扩展有 `cookies` 权限，能读出 **HttpOnly** 的 SESSDATA
+（`document.cookie` 读不到，这也是唯一可行的浏览器侧入口）。
+
+```bash
+python extract_bilibili.py --check            # 认证来源应显示「浏览器登录态」
+python -m src.bili_browser_cookie status      # 前置条件自检
+python -m src.bili_browser_cookie check       # 真读一次并校验（不打印凭证）
+```
+
+| 条件 | 说明 |
+|---|---|
+| Chrome 在运行 | 扩展只活在 Chrome 里 |
+| 扩展已启用 | `chrome://extensions` 里的 `lpehfdbaffbclngkhmdcfjooelhhlgmc` |
+| Chrome 已登录 B站 | 未登录只能读到 buvid，会明确报「未登录」 |
+| daemon 或 `websockets` | daemon 在跑走 HTTP；没跑就用 `websockets` 起迷你 daemon |
+
+> **为什么不能直接读 Chrome 的 cookie 库**：Chrome 127+ 用 app-bound 加密
+> （`APPB` 密钥外层由 SYSTEM DPAPI 保护），非管理员解不开；而且 Chrome 运行期间
+> `Network/Cookies` 是拒绝读取的（`ERROR_SHARING_VIOLATION`）。这是浏览器刻意堵死的，
+> 不要再尝试「写个脚本解密」——浪费时间。要么借扩展，要么粘 token。
+
+### 路线 C（兜底）：手机扫码一次性会话
+
+```bash
 # ① 生成二维码（图落到临时目录）
 python src/bili_auth.py login --no-wait --qr-out "%TEMP%\bili_ephemeral\qr.png"
 
 # ② 把这张 PNG 给用户扫（agent 用 present_files 展示），手机 B站 App 扫码确认
 
-# ③ 等待确认（二维码约 3 分钟内有效；超时/失效后自动生成第二枚再等一轮，共两轮）
+# ③ 等待确认（二维码约 3 分钟有效；超时/失效自动换一枚再等一轮，共两轮）
 python src/bili_auth.py wait --timeout 150
 ```
 
-> `qr_login` 默认 `rounds=2`：第一枚二维码超时或失效后**自动重新生成一枚**再等一轮，
-> 两轮都没扫上才算失败。扫码超时太常见（手机不在手边、确认页加载慢），
-> 不该让整个任务直接失败。
+二维码由 `src/qr_min.py` **自己画**（纯标准库，矩阵与 qrcode 库逐格比对过），
+不需要 `qrcode` / `Pillow`。
 
-成功后凭证写在 `%TEMP%\bili_ephemeral\session.json`（临时目录，不在仓库里），
-默认 **30 分钟 TTL**；到期、或任何一次读取发现过期，**当场覆写删除**。
+成功后凭证写在 `%TEMP%\bili_ephemeral\session.json`，默认 **30 分钟 TTL**；
+到期、或任何一次读取发现过期，当场覆写删除。结束时调
+`passport.bilibili.com/login/exit/v2` 注销服务端会话——**只对扫码会话这么做**。
 
-**为什么安全**
-
-- 不碰浏览器、不要密码；二维码由 B站下发，不经第三方
-- 拿到的是**独立设备会话**，注销只影响这一份，手机和其它设备照常登录
-- 结束调 `passport.bilibili.com/login/exit/v2` 注销服务端会话，再覆写删除本地文件
-- 即使用户忘了收尾，TTL 到期也会自动失效并删文件
-
-**收尾**（extract 脚本默认自动执行，也可手动）：
+**收尾**
 
 ```bash
-python extract_bilibili.py --logout     # 注销服务端会话 + 焚毁本地
-python src/bili_auth.py status          # 查看当前会话（只显示状态，不打印凭证）
+python extract_bilibili.py --logout     # 扫码会话：注销+焚毁；借用型：只清本地缓存
+python src/bili_auth.py status          # 会话状态 + token 剩余天数（不打印凭证）
 ```
 
-**注销失败怎么办**：网络抖动时 `login/exit/v2` 可能超时。此时脚本**不会**假装成功——
+**注销失败怎么办**：网络抖动时 `login/exit/v2` 可能超时。脚本**不会**假装成功——
 会保留 `pending_revoke.json` 待办并告警，下次 `--logout` 自动补注销。
 若仍失败，让用户立即在手机 B站 App「设置 → 退出登录」作废全部会话，这是最终兜底。
 
@@ -103,20 +164,26 @@ python src/bili_auth.py status          # 查看当前会话（只显示状态�
 
 | 场景 | 做法 |
 |---|---|
-| 单次提取 | `login --no-wait` → present_files 展示二维码 → `wait` → 再跑 extract |
+| 已存 token（最常见） | 直接跑，什么都别问；`--check` 里看到「长期 token」就对了 |
+| 没 token、Chrome 已登录 B站 | 直接跑，`auto` 会自己借 Chrome；想固化就 `token --from-browser` |
+| 没 token、也不方便借 Chrome | `token --set` 让用户粘一次；或 `login --no-wait` → present_files 展示二维码 → `wait` |
 | 用户说「扫好了」 | 直接 `wait`（沿用上次二维码，未过期时很快出结果） |
-| 批量多轮 | 加 `--keep-session` 复用同一会话，全部跑完再 `--logout` |
-| 无人值守 / 定时任务 | 不支持长期 Cookie。需要登录时停下并请用户扫码；不得为省一步而把 Cookie 写进 `.env` |
+| 用户不想让脚本读浏览器 | 加 `--no-browser` |
+| 批量多轮 | 借用型凭证本来就复用，直接连跑；扫码来源加 `--keep-session` |
+| 无人值守 / 定时任务 | 只能用 token（借用型不注销、可持续复用）；仍不得把 Cookie 写进 `.env` |
 
-`--login` 取值：`auto`（一次性会话→扫码，默认）、`session`、`qr`、`none`。
-默认行为：**跑完自动注销 + 焚毁**；`--keep-session` 保留。
+`--login` 取值：`auto`（默认，四档依次）、`session`（只用本地缓存）、`token`、
+`browser`（强制读 Chrome）、`qr`（强制扫码）、`none`（匿名）。
+默认行为：扫码会话跑完自动注销 + 焚毁；`token` / `browser` **永不注销**，只按 TTL 清缓存。
 
 **隐私规则（硬规则）**
 
 - 不把 SESSDATA、bili_jct、DedeUserID、COS 临时密钥写进 `.env`、日志、笔记或聊天。
-- `status` 只显示是否有凭证和剩余 TTL，永不打印凭证值。
+  （例外：用户显式 `token --set` 存的 `token.json` 是 opt-in 的本地凭证，需告知路径与撤销方式。）
+- `status` / `token --show` / `bili_browser_cookie check` 只显示有无与 TTL，永不打印凭证值。
 - 二维码只用于本次扫码；任务结束或 TTL 到期后覆写删除。
-- 如果后台任务正在等待 Whisper 授权，一次性会话可暂留到用户答复或 TTL 到期；不得延长成长期凭证。
+- 等待 Whisper 授权时可暂留一次性会话到用户答复或 TTL 到期；不得延长成长期凭证。
+- **借用型凭证（`token` / `browser`）永远不调注销接口** —— 见「三条铁律」下的两道闸门。
 
 ## 标准流程
 
@@ -150,6 +217,9 @@ python extract_bilibili.py BV1xxxxxxx --allow-whisper
 
 # 任一分P无字幕就中止，避免误跑几小时转写
 python extract_bilibili.py BV1xxxxxxx --require-subtitle
+
+# 只要音频（DASH m4a，不取字幕、不抽帧）—— 纯标准库就能跑
+python extract_bilibili.py BV1xxxxxxx --audio-only --pages 1-10
 
 # 指定分P / 多进程 / 保留会话给下批用
 python extract_bilibili.py BV1xxxxxxx --pages 1-10,15 --workers 3 --keep-session
@@ -234,7 +304,7 @@ python tools/cleanup.py --all --yes     # 确认后清（进回收站，可恢�
   `baseUrl` + `backupUrl` 多源冗余，流式存 `.m4a`（先写 `.part` 再 `os.replace`）。
   **不需要 yt-dlp**（依赖清单里已移除，别再加回来）。早期版本借用 `bilibili-api` 的
   `get_download_url`，但它自带网络栈、无视系统代理，代理环境下必挂，已改成用本模块 session。
-- **凭证**：下载音频只使用「一次性扫码会话」；不读取 `.env` 长期 Cookie
+- **凭证**：优先用借来的 Chrome 登录态（不注销），退化到一次性扫码会话；不读取 `.env` 长期 Cookie
 - **串行下载音频**：bilivideo.com CDN 对并发下载限流（SSL UNEXPECTED_EOF），必须逐个来
 - **并行转写**：`--workers N` 走多进程；若环境不支持 spawn（会 BrokenProcessPool），自动退回串行，不会整批失败
 - **输出简体**：whisper 对中文默认吐繁体，已统一转简体（`zhconv`，缺失时用内置表兜底）
@@ -869,7 +939,12 @@ python tools/cleanup.py --all --yes  # 执行
 
 | 现象 | 原因 / 处理 |
 |---|---|
-| 所有视频「探测不到字幕」 | 会话过期或未登录，跑 `--check` 确认，重新扫码 |
+| 所有视频「探测不到字幕」 | 会话过期或未登录。先跑 `--check` 看认证来源，再 `python -m src.bili_browser_cookie check` 确认浏览器侧 |
+| 提示「保存的 token 已失效」 | token 到期或被 B站 作废。`token --set` 重新粘一份，或 `token --forget` 后走扫码 |
+| 提示「本地还没有 token」 | 还没配置。`python src/bili_auth.py token --set` 粘一次即可长期免登录 |
+| 提示「Chrome 里没有 B站 SESSDATA」 | 浏览器当前未登录 B站。在 Chrome 登录后重跑，或 `--login qr` 扫码 |
+| 提示「20s 内没有扩展连上来」 | Chrome 没开 / 扩展被停用 / 端口被别的进程占。`python -m src.bili_browser_cookie status` 逐项看 |
+| 提示「daemon 拒绝执行（HTTP 403）」 | 少了 `X-OpenCLI` 请求头（本模块已带）；若是老版本 daemon，`opencli daemon restart` |
 | 扫码一直超时 | 二维码约 3 分钟有效；重新 `login --no-wait` 生成 |
 | `HTTP 412` / `code -412` | WBI 接口被风控；脚本自动降级老接口并本会话禁用 WBI，不影响取字幕 |
 | 有字幕按钮但 track 为 0 | 未登录，AI 字幕不下发 |
@@ -883,13 +958,14 @@ python tools/cleanup.py --all --yes  # 执行
 | AI 字幕把英文术语听错 | 中文 AI 字幕对专有名词识别差（DeepSeek→"deep sick"、DeepInfer→"d info"）。技术视频引用术语需人工校对；需要 Whisper 对比时先问用户，同意后再加 `--allow-whisper` |
 | 中途报「登录态无效」 | 会话 TTL 到期，重扫一次；长任务用 `--keep-session` 并加长 `--session-ttl`。注意：**只有 B站 明确回 -101 才会焚毁会话**，网络超时只告警不烧会话 |
 | `getaddrinfo failed` / `ProxyError` / `502` | 本机代理链路抖动。脚本会 TCP 预检 `HTTPS_PROXY` 死端口并自动切直连，3 秒后整链路再试一轮；仍失败说明代理客户端挂了，重启代理或换节点 |
-| 登录态报 `-101` | 一次性会话已过期。重新扫码；不要从浏览器复制长期 Cookie 写进 `.env` |
+| 登录态报 `-101` | 会话已过期。token 来源重新 `token --set`；浏览器来源 `--login browser`；扫码来源重新扫码。不要手抄 Cookie 写进 `.env` |
+| 改了代码后报 `ModuleNotFoundError: requests` | 有人把核心链路又绑回 requests 了。核心只用标准库（`src/bili_http.py`），`python selftest_subtitle.py` 的「零依赖」那项会当场报红 |
 | 用户说「合成一份」，做出来却比单篇「少了很多」 | 合并只许机械拼接，不许概括精简。先看「不做合并」节——默认不该合并；确需合并时跑 `tools/merge_notes.py` + `verify_merge.py` 四维校验 |
 
 ## 自检
 
 ```bash
-python selftest_subtitle.py              # 75 项离线测试（签名/优先级/合段/缓存/覆盖度/会话/焚毁/繁简）
+python selftest_subtitle.py              # 149 项离线测试（签名/HTTP/二维码/凭证/繁简/零依赖）
 python selftest_subtitle.py --audio a.m4a  # 额外实测转写链路（不联网，需本地音频）
 python selftest_subtitle.py --live BV1xx # 额外做一次真实探测
 python src/bili_auth.py status --json    # 会话状态（不含凭证内容）

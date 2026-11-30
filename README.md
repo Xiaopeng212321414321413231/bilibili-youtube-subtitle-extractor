@@ -134,16 +134,23 @@ https://space.bilibili.com/123456789/video
 
 这样做的好处是检索友好：在知识库里看到的是「P01 / P02 / …」一排条目，点哪一集看哪一集，不用在几万字的长文档里翻。图片也能保持原始清晰度——合并成单文件会超过知识库的体积上限，被迫压图。
 
-### 认证：扫码 + 一次性会话
+### 认证：三档，按「干预最少」排序
 
-| 做法 | 说明 |
-|---|---|
-| 手机扫码登录 | 二维码由 B站下发，不经过第三方，不收密码 |
-| 独立设备会话 | 注销只影响这一份，手机和其它设备照常 |
-| 用完即焚 | 任务结束自动 logout + 覆写删除本地文件 |
-| 不含长期 Cookie | 不读取 `.env` 中的 SESSDATA / bili_jct / DedeUserID |
+B站 AI 字幕必须登录才下发。登录方式有三档，`--login auto` 依次尝试：
 
-全程不保存长期 Cookie，跑完不残留任何凭证。
+| 档位 | 需要什么 | 特点 |
+|---|---|---|
+| **长期 token**（推荐） | 一次性粘贴 SESSDATA | 之后**永不再登录**，不依赖任何外部工具，随时 `token --forget` 撤销 |
+| 借 Chrome 登录态 | Chrome + opencli 扩展 | 零配置，但要开浏览器、装扩展 |
+| 手机扫码 | 手机 | 兜底；二维码自己画（纯 zlib 生成 PNG，不用第三方库） |
+
+扫码走的是**一次性设备会话**：注销只影响这一份，手机和其它设备照常，跑完自动 logout + 覆写删除。
+token 与「借 Chrome」属于**借用型凭证**：只读、只清本地缓存、**绝不调用注销接口**
+（否则会把你从自己的浏览器里踢下线），代码里有两道闸门挡着。
+
+> 为什么不能直接读 Chrome 的 cookie 库？Chrome 127+ 起 Cookie 用 app-bound 加密
+> （`APPB` 密钥外层由 SYSTEM DPAPI 保护），非管理员身份解不开 —— 这是浏览器
+> 故意堵死的路，不是本项目的取舍。所以要么用扩展借，要么手动粘一次。
 
 ### YouTube：自研解析，只依赖 1 MB
 
@@ -177,12 +184,15 @@ python tools/cleanup.py --all --yes   # 执行（进回收站，可恢复）
 ```bash
 git clone https://github.com/Xiaopeng212321414321413231/bilibili-youtube-subtitle-extractor
 cd bilibili-youtube-subtitle-extractor
-pip install -r requirements.txt
+python src/bili_auth.py token --set      # 粘一次 SESSDATA，之后不用再登录
 ```
 
 ```bash
 # 探测：哪些分P有字幕、多少时长（3 秒，不下载任何东西）
 python -m src.bili_notes BV1hbM9zrEwD --probe
+
+# 只要音频（不取字幕、不抽帧，零第三方依赖）
+python extract_bilibili.py BV1hbM9zrEwD --audio-only --pages 1-3
 
 # 跑整个合集：下载 → 抽帧 → 取字幕 → 分章 → 素材包
 python -m src.bili_notes BV1hbM9zrEwD --pages 1-17 --frames 5 --cols 5
@@ -194,7 +204,7 @@ python tools/split_notes.py --bv BV1hbM9zrEwD
 python tools/cleanup.py
 ```
 
-> B站 需要扫码登录（一次性会话，用完自动注销焚毁）。跑到需要登录时会自动出二维码，手机扫一下就行。
+> 登录已经有 token 就不必再管；没有 token 时跑到需要登录会自动出二维码，手机扫一下就行。
 
 **给 AI agent 用**：`SKILL.md` 是完整的操作说明（怎么调、边界在哪、为什么这么设计），读完不需要再翻源码。
 
@@ -204,8 +214,10 @@ python tools/cleanup.py
 
 ```
 src/
-  bili_subtitle.py     B站字幕（纯 requests + WBI 签名，不依赖第三方 SDK）
-  bili_auth.py         扫码登录 + 一次性会话 + 焚毁
+  bili_http.py         零依赖 HTTP 层（urllib 版 Session，替代 requests）
+  bili_subtitle.py     B站字幕（标准库 + WBI 签名，不依赖第三方 SDK）
+  bili_auth.py         登录：长期 token / 借 Chrome / 扫码
+  qr_min.py            零依赖二维码（纯 zlib 生成 PNG，不用 qrcode/Pillow）
   bili_frames.py       下载视频流、按章节抽帧、感知哈希去重、联系表
   bili_notes.py        编排：字幕→分章→抽帧→底稿
   youtube_client.py    YouTube：InnerTube 解析 + 分片并发下载
@@ -222,9 +234,18 @@ tools/
 
 ## 依赖
 
+**核心零依赖**：登录（token / 扫码）、WBI 签名、AI 字幕、音频下载只用 Python 标准库，
+`git clone` 之后不用 `pip install` 就能跑。
+
+按需开启的可选能力（见 `requirements.txt` 注释）：
+
 ```bash
-pip install -r requirements.txt              # 核心：处理 B站，无系统包依赖
-pip install -r requirements-youtube.txt      # 可选：只有 YouTube 需要（curl_cffi 1MB）
+pip install av                 # 抽帧（做图文笔记需要）
+pip install faster-whisper     # 无字幕时本地转写（默认关闭）
+pip install opencc-python-reimplemented   # 繁简转换更准（内置 392 字兜底）
+pip install send2trash         # 删中间产物走回收站
+pip install websockets         # 从 Chrome 借登录态（opencli 扩展那条路）
+pip install -r requirements-youtube.txt   # 只有 YouTube 需要（curl_cffi 1MB）
 ```
 
 **不需要 ffmpeg**：抽帧走 PyAV，音频走平台自己的流。**也没有 yt-dlp**。

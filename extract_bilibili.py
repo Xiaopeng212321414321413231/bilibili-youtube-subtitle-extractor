@@ -487,14 +487,22 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--ignore-like-filter", action="store_true", help=f"忽略点赞 < {MIN_LIKE} 跳过规则")
     ap.add_argument("--require-subtitle", action="store_true", help="任一分P无字幕就中止，不进入转写")
     ap.add_argument("--check", action="store_true", help="自检：登录态 / WBI 签名 / 字幕接口连通性")
+    ap.add_argument("--audio-only", action="store_true",
+                    help="只下音频（DASH m4a），不取字幕、不抽帧 —— 纯标准库即可跑")
     ap.add_argument("--debug", action="store_true", help="输出调试日志（含每次请求/重试/校验细节）")
     ap.add_argument("--log-file", default="", help="把完整日志另存到文件（便于事后定位）")
-    ap.add_argument("--login", choices=["auto", "session", "qr", "none"], default="auto",
-                    help="auto=一次性会话→扫码；session=只用一次性会话；qr=强制扫码；none=匿名")
+    ap.add_argument("--login", choices=["auto", "session", "token", "browser", "qr", "none"],
+                    default="auto",
+                    help="auto=本地缓存→长期token→借Chrome→扫码；session=只用本地缓存；"
+                         "token=用已存 token（零依赖）；browser=强制读 Chrome；qr=强制扫码；none=匿名")
+    ap.add_argument("--no-browser", action="store_true",
+                    help="auto 模式下不读浏览器 Cookie，直接走扫码")
     ap.add_argument("--keep-session", action="store_true", help="任务结束不注销会话（默认用完即焚）")
-    ap.add_argument("--logout", action="store_true", help="只注销并焚毁当前一次性会话")
+    ap.add_argument("--logout", action="store_true", help="只注销并焚毁当前会话（浏览器来源只清本地）")
     ap.add_argument("--qr-out", default="", help="登录二维码 PNG 输出路径")
     ap.add_argument("--session-ttl", type=int, default=1800, help="扫码会话有效期秒数（默认 1800）")
+    ap.add_argument("--browser-ttl", type=int, default=7200,
+                    help="借 Chrome 登录态的本地缓存秒数（默认 7200）")
     ap.add_argument("--qr-timeout", type=int, default=180, help="等待扫码秒数（默认 180）")
     return ap
 
@@ -531,6 +539,8 @@ def main() -> None:
             qr_out=args.qr_out,
             ttl=args.session_ttl,
             qr_timeout=args.qr_timeout,
+            browser=not args.no_browser,
+            browser_ttl=args.browser_ttl,
         )
         if auth.get("creds"):
             client.apply_credentials(auth["creds"])
@@ -544,15 +554,50 @@ def main() -> None:
         log.warning("登录态无效 —— %s", who)
     else:
         log.info("登录态正常：%s%s", who,
-                 "（一次性会话，任务结束自动注销）" if auth.get("ephemeral") else "")
+                 "（一次性会话，任务结束自动注销）" if auth.get("ephemeral")
+                 else "（浏览器登录态，不会注销）" if auth.get("source") == "browser" else "")
 
     if args.check:
-        print(f"  认证来源       : {auth.get('source')} {'(一次性)' if auth.get('ephemeral') else ''}")
+        src = auth.get("source")
+        src_label = {"token": "长期 token（本地保存，零依赖）",
+                     "browser": "浏览器登录态（借 Chrome，免扫码）",
+                     "qr": "一次性扫码会话"}.get(src, src)
+        print(f"  认证来源       : {src_label}")
         print(f"  登录校验       : {'✓ ' + who if ok else '✗ ' + who}")
         print(f"  会话剩余       : {auth.get('ttl', 0) // 60} 分钟")
-        print("  凭证策略       : 仅一次性扫码会话；不读取 .env Cookie")
+        print("  凭证策略       : 优先本地 token（不注销）；其次借 Chrome；"
+              "扫码会话用完即焚；不读 .env")
         print(f"  字幕缓存目录   : {CACHE_DIR}")
         print(f"  whisper 模型   : {args.model}（{MODEL_DIR}）")
+        if auth.get("ephemeral") and not args.keep_session:
+            destroy_session(auth["creds"])
+        return
+
+    if args.audio_only:
+        from bilibili_client import download_audio  # 延迟导入，只在这条分支需要
+
+        if not args.bvids:
+            ap.print_help()
+            return
+        for raw in args.bvids:
+            bvid = raw.strip().split("/video/")[-1].split("/")[0].split("?")[0]
+            if not bvid.startswith("BV"):
+                log.error("无法识别 BV 号: %s", raw)
+                continue
+            try:
+                view = client.get_view(bvid)
+                pages = view["pages"]
+                want = parse_pages(args.pages) if args.pages else []
+                picked = [p for p in pages if not want or p["page"] in want]
+                if not picked:
+                    log.error("%s 没有匹配的分P", bvid)
+                    continue
+                for page in picked:
+                    path = download_audio(bvid, page["cid"])
+                    size = os.path.getsize(path) / 1048576
+                    print(f"{bvid} P{page['page']:02d} → {path}（{size:.1f} MB）", flush=True)
+            except Exception as e:  # noqa: BLE001
+                log.error("%s 音频下载失败: %s", bvid, e)
         if auth.get("ephemeral") and not args.keep_session:
             destroy_session(auth["creds"])
         return
@@ -563,7 +608,7 @@ def main() -> None:
             destroy_session(auth["creds"])
         return
 
-    if args.probe:
+    if args.probe and auth.get("ephemeral"):
         log.info("提示：--probe 结束后仍会注销一次性会话，避免重复扫码请加 --keep-session")
 
     wait_for_consent = False
